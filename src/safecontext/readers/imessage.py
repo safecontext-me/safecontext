@@ -442,6 +442,45 @@ class MessagesReader:
         return [r[0] for r in self.conn.execute(
             "SELECT guid FROM message WHERE is_read = 0 AND is_from_me = 0")]
 
+    def live_rows(self, until_rowid: int) -> List[Tuple[int, str, bool]]:
+        """(ROWID, guid, readable) of every message up to ``until_rowid`` that Messages still shows: still in a
+        conversation (deleting a message or a whole conversation removes its chat_message_join row,
+        and "Recently Deleted" keeps the row without one), not unsent, and with some text or an
+        attachment left. A superset of what :meth:`messages` yields, so anything stored that isn't
+        listed here was deleted, unsent or emptied in Messages after it was read. ``readable`` is
+        False for rows :meth:`messages` never yields (group events, tapbacks and other associated
+        items), so a caller looking for messages to read again can skip them cheaply."""
+        cols = self._cols["message"]
+        where = ["m.ROWID <= ?",
+                 "EXISTS (SELECT 1 FROM chat_message_join cmj WHERE cmj.message_id = m.ROWID)"]
+        if "date_retracted" in cols:
+            where.append("COALESCE(m.date_retracted, 0) = 0")
+        content = []
+        if "text" in cols:
+            content.append("(m.text IS NOT NULL AND m.text != '')")
+        if "attributedBody" in cols:
+            content.append("m.attributedBody IS NOT NULL")
+        if "cache_has_attachments" in cols:
+            content.append("COALESCE(m.cache_has_attachments, 0) != 0")
+        if content:
+            where.append("(" + " OR ".join(content) + ")")
+        readable = ["1"]
+        if "item_type" in cols:
+            readable.append("COALESCE(m.item_type, 0) = 0")
+        if "associated_message_type" in cols:
+            readable.append("COALESCE(m.associated_message_type, 0) < 1000")
+        sql = f"SELECT m.ROWID, m.guid, {' AND '.join(readable)} FROM message m WHERE {' AND '.join(where)}"
+        return [(r[0], r[1], bool(r[2])) for r in self.conn.execute(sql, (until_rowid,))]
+
+    def edit_versions(self, until_rowid: int) -> Dict[str, int]:
+        """guid -> date_edited for every edited message up to ``until_rowid`` (macOS 13+). A message
+        whose value differs from the last sync's was edited since; read it again by guid."""
+        if "date_edited" not in self._cols["message"]:
+            return {}
+        return {r[0]: r[1] for r in self.conn.execute(
+            "SELECT guid, date_edited FROM message WHERE ROWID <= ? AND COALESCE(date_edited, 0) != 0",
+            (until_rowid,))}
+
     def conversations(self) -> List[Conversation]:
         c = lambda col: self._col("chat", "c", col)  # noqa: E731
         rows = self.conn.execute(

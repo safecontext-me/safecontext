@@ -25,6 +25,9 @@ import { appOf, recordStat, toolOf } from "./stats.js";
 
 const LINK_RE = /^[A-Za-z0-9_-]{43}$/;          // 256 random bits, base64url
 const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
+// Stored as "device" once the Mac regenerated its link. Never a sha256 hex digest, so no secret
+// matches it: the old link can't be claimed again, and every request to it is refused.
+export const REVOKED_DEVICE = "revoked";
 export const MAX_REQUEST_BYTES = 64 * 1024;
 export const MAX_RESPONSE_BYTES = 1024 * 1024;  // a Workers WebSocket message is at most 1 MiB
 const MAC_TIMEOUT_MS = 25_000;
@@ -115,6 +118,8 @@ export class LinkRelay extends DurableObject {
     ctx.issuer = `${ctx.origin}/g/${r.link}`;
     ctx.resource = `${ctx.issuer}/mcp`;
     try {
+      // A regenerated (revoked) link is gone for good: no connect, sign-in, token or MCP call.
+      if (await this.ctx.storage.get("device") === REVOKED_DEVICE) return json({ error: "not_found" }, 404);
       switch (r.sub) {
         case "/connect": return await this.connect(request);
         case "wk:resource": return json(this.resourceMetadata(ctx));
@@ -177,6 +182,10 @@ export class LinkRelay extends DurableObject {
     let msg;
     try { msg = JSON.parse(data); } catch { return; }
     if (!msg || typeof msg !== "object") return;
+    if (await this.ctx.storage.get("device") === REVOKED_DEVICE) {  // a frame that raced the revoke: store nothing
+      try { ws.close(4001, "link revoked"); } catch {}
+      return;
+    }
     switch (msg.t) {
       case "http_result": {
         const p = this.pending.get(msg.id);
@@ -202,9 +211,18 @@ export class LinkRelay extends DurableObject {
         return;
       }
       case "revoke_all":
-        // The Mac regenerated its link: forget everything this link ever held.
-        await this.ctx.storage.deleteAll();
-        try { ws.close(4001, "link revoked"); } catch {}
+        // The Mac regenerated its link: forget everything this link ever held, but keep a
+        // tombstone. With no "device" left, the first secret to connect would own the link again
+        // (connect() above), so anyone holding the old link could pose as the Mac. Done with no
+        // other event in between, so no connect can slip in after the wipe and before the tombstone.
+        await this.ctx.blockConcurrencyWhile(async () => {
+          await this.ctx.storage.deleteAll();
+          await this.ctx.storage.put("device", REVOKED_DEVICE);
+        });
+        for (const other of this.ctx.getWebSockets()) {
+          try { other.close(4001, "link revoked"); } catch {}
+          this.failPending(other);
+        }
         return;
     }
   }

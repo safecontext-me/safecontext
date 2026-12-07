@@ -33,6 +33,7 @@ re-scrub). SafeContext only reads it: gmail.readonly can't mark anything read.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -42,7 +43,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from .auth import NeedsReconnect, TransientAuthError
-from .errors import NeedsPermission, TransientError
+from .errors import NeedsPermission, SourceWiped, TransientError
 from .gmail_api import FULL_MODE_QUERY, GmailAPI, HistoryExpired
 from .gmail_parse import HistoryChanges, parse_gmail_message
 from .scrub import Dropped, scrub
@@ -54,6 +55,7 @@ log = logging.getLogger("safecontext.sync")  # ids and counts only, never conten
 @dataclass
 class SyncResult:
     status: str                 # "ok" | "needs_reconnect" | "needs_permission" | "retry_later" | "busy"
+                                #  | "cancelled" (the source was disconnected and deleted mid-sync)
     phase: str = ""             # "backfill" | "incremental" | "resync"
     message: str = ""
     fetched: int = 0
@@ -98,6 +100,12 @@ def read_heartbeat(store: Store, source: str = GMAIL) -> Optional[dict]:
     if not _pid_alive(int(hb.get("pid") or 0)):
         return None  # that process ended without cleaning up (killed, crashed)
     return hb
+
+
+def sync_fence(store: Store, source: str):
+    """Store.sync_fence, or a no-op for a store without one (test doubles)."""
+    fence = getattr(store, "sync_fence", None)
+    return fence(source) if fence else contextlib.nullcontext()
 
 
 def lock_path(store: Store, source: str):
@@ -198,6 +206,10 @@ class BaseSyncer:
     # --- public -----------------------------------------------------------
 
     def run(self) -> SyncResult:
+        with sync_fence(self.store, self.source):
+            return self._run_locked()
+
+    def _run_locked(self) -> SyncResult:
         self.result = SyncResult(status="ok")
         if self._lock and not self._lock.acquire():
             self.result.status = "busy"
@@ -210,8 +222,18 @@ class BaseSyncer:
         try:
             self._beat()
             return self._run()
+        except SourceWiped:
+            # Disconnected and deleted while syncing: the wipe already removed everything, and this
+            # sync's writes are refused from then on (Store.sync_fence). Nothing to record.
+            log.info("%s sync stopped: the source was disconnected and deleted", self.source)
+            self.result.status = "cancelled"
+            self.result.message = "Sync stopped: the source was disconnected and its data deleted."
+            return self.result
         finally:
-            self.state.set(HEARTBEAT_KEY, None)
+            try:
+                self.state.set(HEARTBEAT_KEY, None)
+            except SourceWiped:
+                pass  # the wipe removed the heartbeat with the rest of the source's state
             if hasattr(self.api, "wait_hook"):
                 self.api.wait_hook = None
             if self._lock:

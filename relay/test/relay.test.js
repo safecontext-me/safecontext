@@ -1,7 +1,8 @@
 // Run with `npm test` (Miniflare via @cloudflare/vitest-pool-workers). Nothing is deployed.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { OFFLINE_MESSAGE, REFRESH_GRACE_S, callbackAllowed, cleanName, hostAllowed, route, s256 } from "../src/relay.js";
+import { OFFLINE_MESSAGE, REFRESH_GRACE_S, REVOKED_DEVICE, callbackAllowed, cleanName, hostAllowed, route, s256 }
+  from "../src/relay.js";
 import { APPS, EVENTS, OUTCOMES, dataPoint, linkToken, sizeBucket, toolAllowed } from "../src/stats.js";
 
 const ORIGIN = "https://relay.safecontext.me";
@@ -647,10 +648,36 @@ describe("MCP forwarding rules", () => {
     const t = await signIn(l, mac);
     mac.send({ t: "revoke_all" });
     await new Promise((r) => setTimeout(r, 50));
-    expect((await call(l, t.access_token, toolCall("search", { query: "x" }))).status).toBe(401);
+    expect((await call(l, t.access_token, toolCall("search", { query: "x" }))).status).toBe(404);
+    // Everything the link held is gone; only the tombstone that keeps it from being claimed again is left.
     const left = await runInDurableObject(env.LINKS.get(env.LINKS.idFromName(l)), async (_, state) =>
-      [...(await state.storage.list()).keys()]);
-    expect(left).toEqual([]);
+      [...(await state.storage.list())]);
+    expect(left).toEqual([["device", REVOKED_DEVICE]]);
+  });
+
+  it("a regenerated link can't be claimed again by anyone holding the old link", async () => {
+    const l = rand();
+    const mac = await connectMac(l);
+    const t = await signIn(l, mac);
+    mac.send({ t: "revoke_all" });
+    await new Promise((r) => setTimeout(r, 50));
+    // Someone with the old link and a fresh secret tries to become "the Mac": refused, and nothing is stored.
+    const thief = await connectMac(l, rand());
+    expect(thief.status).toBe(404);
+    // The old secret is refused too (the Mac forgot it, but it may have leaked).
+    expect((await connectMac(l, mac.secret)).status).toBe(404);
+    expect(await storageOf(l)).toEqual(new Map([["device", REVOKED_DEVICE]]));
+    // A connector still holding the old link can't start a new sign-in or use its old tokens.
+    const reg = await SELF.fetch(`${ORIGIN}/g/${l}/register`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_name: "Grok", redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+    });
+    expect(reg.status).toBe(404);
+    expect((await SELF.fetch(`${ORIGIN}/g/${l}/authorize?response_type=code`)).status).toBe(404);
+    expect((await SELF.fetch(`${ORIGIN}/g/${l}/.well-known/oauth-authorization-server`)).status).toBe(404);
+    expect((await call(l, t.access_token, toolCall("search", { query: "x" }))).status).toBe(404);
+    expect((await call(l, null, toolCall("list_sources"))).status).toBe(404);
+    expect(await storageOf(l)).toEqual(new Map([["device", REVOKED_DEVICE]]));
   });
 
   it("stores no request or response content", async () => {
