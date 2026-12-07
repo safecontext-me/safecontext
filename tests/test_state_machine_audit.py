@@ -1,9 +1,11 @@
-"""Failing tests from the implicit-state-machine audit (SPIC-6). Each one pins a bug that is
-still open; they fail on main until the bug is fixed. Report only: no fixes here."""
+"""Tests from the implicit-state-machine audit (SPIC-6). Findings 1 and 2 are fixed (SPIC-7); the
+tests for findings 4 and 5 still pin open bugs and are marked as expected failures until fixed."""
 from __future__ import annotations
 
 import sqlite3
 import threading
+
+import pytest
 
 from safecontext.demo.fake_gmail import FakeGmail
 from safecontext.demo.fake_messages import FakeFullDiskAccess, demo_names, make_messages_db
@@ -22,11 +24,18 @@ def _msg(i: int, unread: bool = True) -> RawMessage:
                       internal_date_ms=1_700_000_000_000 + i * 1000)
 
 
+OPEN_FINDING_4 = pytest.mark.xfail(strict=True, reason="SPIC-6 finding 4 (Gmail mode switch keeps old content): "
+                                                        "still open, not part of SPIC-7")
+OPEN_FINDING_5 = pytest.mark.xfail(strict=True, reason="SPIC-6 finding 5 (read state after history expiry): "
+                                                        "still open, not part of SPIC-7")
+
+
 def _gmail(store, api, revokes=None):
     return default_sources(store, gmail_factory=lambda a, m: api, gmail_connect=lambda m, e: api.email,
                            revoke_fn=lambda account, revoke=True: (revokes or []).append(revoke))
 
 
+@OPEN_FINDING_5
 def test_read_state_is_refreshed_after_history_expires(tmp_path):
     """sync.py _incremental: a HistoryExpired resync resets labels_state but not read_state, and
     the backfill skips ids already stored, so mail read in Gmail during the gap stays unread here."""
@@ -68,6 +77,7 @@ def test_disconnect_and_delete_during_a_sync_leaves_nothing_behind(tmp_path):
     assert store.get_state(GMAIL, "history_id") is None
 
 
+@OPEN_FINDING_4
 def test_switching_to_headers_only_removes_stored_bodies(tmp_path):
     """GmailSource.connect only rewrites sync_mode; stored rows keep the old mode's content."""
     store, api = Store(tmp_path / "mail.db"), FakeGmail()
@@ -81,6 +91,7 @@ def test_switching_to_headers_only_removes_stored_bodies(tmp_path):
     assert all(not store.read_item(f"m{i}").body for i in range(3))
 
 
+@OPEN_FINDING_4
 def test_switching_to_full_fetches_bodies(tmp_path):
     store, api = Store(tmp_path / "mail.db"), FakeGmail()
     for i in range(3):

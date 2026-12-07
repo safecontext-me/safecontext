@@ -11,6 +11,7 @@ are skipped by the reader.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -23,12 +24,13 @@ from ..readers import imessage as reader
 from ..scrub import RawItem
 from ..scrub.models import Attachment
 from ..store import Store
-from .base import FULL_DISK_ACCESS, MACOS_PERMISSION, ReaderSource, Requirement, full_disk_access_help
+from .base import FULL_DISK_ACCESS, MACOS_PERMISSION, ReaderChanges, ReaderSource, Requirement, full_disk_access_help
 
 log = logging.getLogger("safecontext.sources.imessage")
 
 IMESSAGE = "imessage"
 ME = "Me"
+EDITS_KEY = "edits"  # source_state: JSON {guid: date_edited} of edited messages, as last stored
 
 AccessFn = Callable[[Optional[os.PathLike]], reader.AccessStatus]
 NamesFn = Callable[[], Callable[[str], Optional[str]]]
@@ -70,6 +72,7 @@ class IMessageSource(ReaderSource):
         self._convs: Dict[str, reader.Conversation] = {}
         self._name: Callable[[str], Optional[str]] = lambda h: None
         self._unread: Optional[List[str]] = None
+        self._changes: Optional[ReaderChanges] = None
         self._names_cache: Optional[Tuple[float, Callable[[str], Optional[str]]]] = None
 
     # --- access ---------------------------------------------------------------
@@ -103,7 +106,11 @@ class IMessageSource(ReaderSource):
             self._name = self._names_fn()
             end = r.max_rowid()  # messages that arrive during this sync wait for the next one
             self._unread = None
+            self._changes = None
             yield from r.messages(since_rowid=int(cursor or 0), until_rowid=end)
+            # Messages already stored can be edited, unsent or deleted later without a new row, so
+            # compare them each sync from the same open database; ReaderSyncer applies the result.
+            self._changes = self._find_changes(r, first=cursor is None, end=end)
             # Read state changes without new rows (a chat read on the iPhone), so take the whole
             # unread set each sync from the same open database; ReaderSyncer copies it onto the store.
             self._unread = r.unread_guids()
@@ -129,6 +136,25 @@ class IMessageSource(ReaderSource):
             return {i: self.to_item(found[i]) if i in found else None for i in ids}
         finally:
             self._convs, self._name = {}, (lambda h: None)
+
+    def _find_changes(self, r: reader.MessagesReader, *, first: bool, end: int) -> ReaderChanges:
+        before = json.loads(self.state.get(EDITS_KEY) or "{}")
+        now = r.edit_versions(end)
+        # The first sync reads every message as it is now; after that, a message whose edit time
+        # moved (or that's edited for the first time) is read again. A store synced before this
+        # check existed has no EDITS_KEY yet, so its edited messages are all read again once.
+        edited = [] if first else [g for g, v in now.items() if before.get(g) != v]
+        changed = list(r.messages_by_guid(edited).values()) if edited else []
+        live: List[str] = []
+        for rowid, guid in r.live_rows(end):
+            live.append(guid)
+            live.append(str(rowid))  # ReaderSyncer stores a record that failed to scrub under its rowid
+        return ReaderChanges(changed=changed, current_ids=live,
+                             state={EDITS_KEY: json.dumps(now, sort_keys=True) if now else None})
+
+    def changes(self) -> Optional[ReaderChanges]:
+        out, self._changes = self._changes, None
+        return out
 
     def unread_ids(self) -> Optional[List[str]]:
         unread, self._unread = self._unread, None

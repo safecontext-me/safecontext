@@ -26,6 +26,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Unio
 from urllib.parse import quote
 
 from . import env as _env
+from .errors import SourceWiped
 from .scrub import SCRUBBER_VERSION, Attachment, Dropped, ScrubbedItem, ScrubbedMessage, scrub_label_name
 from .scrub.models import SYSTEM_LABEL_NAMES, shown_labels
 
@@ -92,6 +93,11 @@ CREATE TABLE IF NOT EXISTS dropped (
     scrubber_version TEXT NOT NULL,
     PRIMARY KEY (source, id)
 );
+
+-- Bumped every time a source's data is deleted (wipe_source / wipe), and never deleted itself.
+-- A sync records its source's epoch when it starts; every write it makes checks the epoch in the
+-- same transaction, so a sync that outlives a wipe can't store anything (see Store.sync_fence).
+CREATE TABLE IF NOT EXISTS source_epoch (source TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 0);
 
 -- Ids listed during a full (re)sync; used to prune items deleted at the source. Ids only.
 CREATE TABLE IF NOT EXISTS seen (source TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (source, id));
@@ -350,6 +356,7 @@ class Store:
         os.chmod(self.path.parent, 0o700)
         self._db = self._connect()
         self._lock = threading.RLock()
+        self._local = threading.local()  # .fence: {source: epoch} for the sync running on this thread
         self._db.row_factory = sqlite3.Row
         for pragma in ("journal_mode=WAL", "secure_delete=ON", "synchronous=NORMAL", "foreign_keys=ON"):
             self._db.execute(f"PRAGMA {pragma}")
@@ -427,13 +434,57 @@ class Store:
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            if self._db.in_transaction:  # nested in this thread's own transaction: that one commits
+                yield self._db
+                return
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                self._check_fence(self._db)
                 yield self._db
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+
+    # sync fence ----------------------------------------------------------------
+    #
+    # "Disconnect and delete" can run while that source is syncing: on another thread of the app,
+    # or in another process (`safecontext disconnect --wipe`). A sync has no safe point to stop at
+    # (it may be inside a network call or a quota wait for minutes), so instead every write the
+    # sync makes is checked against the source's epoch inside the write's own transaction. A wipe
+    # bumps the epoch in the wipe's transaction, so once it commits, nothing the old sync does can
+    # land: its next write raises SourceWiped and the sync ends without storing anything.
+
+    def _check_fence(self, db: sqlite3.Connection) -> None:
+        fence = getattr(self._local, "fence", None)
+        for source, epoch in (fence or {}).items():
+            row = db.execute("SELECT epoch FROM source_epoch WHERE source=?", (source,)).fetchone()
+            if (row[0] if row else 0) != epoch:
+                raise SourceWiped(source)
+
+    def source_epoch(self, source: str) -> int:
+        with self._lock:
+            row = self._db.execute("SELECT epoch FROM source_epoch WHERE source=?", (source,)).fetchone()
+        return row[0] if row else 0
+
+    @contextmanager
+    def sync_fence(self, source: str) -> Iterator[int]:
+        """For the code inside, on this thread: every write fails with SourceWiped once `source` has
+        been wiped after this point. Take it before checking the source is connected, so a wipe in
+        between is caught too. Nested fences for the same source keep the outer (older) epoch."""
+        held = getattr(self._local, "fence", None) or {}
+        if source in held:
+            yield held[source]
+            return
+        with self._lock:
+            # A row must exist so wipe()'s UPDATE of every row moves this source's epoch too.
+            self._db.execute("INSERT OR IGNORE INTO source_epoch(source, epoch) VALUES (?, 0)", (source,))
+        epoch = self.source_epoch(source)
+        self._local.fence = {**held, source: epoch}
+        try:
+            yield epoch
+        finally:
+            self._local.fence = held
 
     def _has_table(self, name: str) -> bool:
         with self._lock:
@@ -525,7 +576,7 @@ class Store:
         return rows[0][0] if rows else None
 
     def set_state(self, source: str, key: str, value: Optional[str]) -> None:
-        with self._lock:
+        with self._tx():  # a transaction, so a sync's state write is checked by its fence
             if value is None:
                 self._db.execute("DELETE FROM source_state WHERE source=? AND key=?", (source, key))
             else:
@@ -602,6 +653,7 @@ class Store:
             # older FTS segments until merged. Clear the index so no word survives.
             db.execute("INSERT INTO items_fts(items_fts) VALUES('delete-all')")
             db.execute("DELETE FROM meta WHERE key != 'schema_version'")
+            db.execute("UPDATE source_epoch SET epoch = epoch + 1")  # stops every running sync's writes
         self._compact()
 
     def wipe_source(self, source: str) -> None:
@@ -609,6 +661,9 @@ class Store:
         with self._tx() as db:
             for table in ("items", "dropped", "seen", "source_state", "item_labels", "thread_tags", "labels"):
                 db.execute(f"DELETE FROM {table} WHERE source=?", (source,))
+            # In the same transaction: a sync of this source still running can't write after this.
+            db.execute("INSERT INTO source_epoch(source, epoch) VALUES (?, 1) "
+                       "ON CONFLICT(source) DO UPDATE SET epoch = epoch + 1", (source,))
             # Merge FTS segments so the deleted source's words leave the index too.
             db.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')")
         self._compact()
@@ -642,7 +697,7 @@ class Store:
             db.executemany("INSERT OR IGNORE INTO seen(source, id) VALUES (?, ?)", [(source, i) for i in ids])
 
     def clear_seen(self, source: str = GMAIL) -> None:
-        with self._lock:
+        with self._tx():
             self._db.execute("DELETE FROM seen WHERE source=?", (source,))
 
     def prune_unseen(self, source: str = GMAIL) -> int:
@@ -655,6 +710,22 @@ class Store:
             db.execute("DELETE FROM item_labels WHERE source=? AND item_id NOT IN "
                        "(SELECT id FROM items WHERE source=?)", (source, source))
             db.execute("DELETE FROM seen WHERE source=?", (source,))
+        return n
+
+    def delete_except(self, source: str, keep_ids: Iterable[str]) -> int:
+        """Remove every one of a source's stored rows (kept or dropped) whose id isn't in `keep_ids`:
+        for a source that can list everything it still has. Returns how many rows were removed."""
+        with self._tx() as db:
+            db.execute("CREATE TEMP TABLE IF NOT EXISTS keep_ids (id TEXT PRIMARY KEY)")
+            db.execute("DELETE FROM keep_ids")
+            db.executemany("INSERT OR IGNORE INTO keep_ids VALUES (?)", ((i,) for i in keep_ids))
+            n = 0
+            for table in ("items", "dropped"):
+                n += db.execute(f"DELETE FROM {table} WHERE source=? AND id NOT IN (SELECT id FROM keep_ids)",
+                                (source,)).rowcount
+            db.execute("DELETE FROM item_labels WHERE source=? AND item_id NOT IN "
+                       "(SELECT id FROM items WHERE source=?)", (source, source))
+            db.execute("DELETE FROM keep_ids")
         return n
 
     # read state ---------------------------------------------------------------

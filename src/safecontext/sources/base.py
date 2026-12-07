@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
@@ -35,11 +35,11 @@ try:
 except ImportError:  # pragma: no cover
     Protocol = object  # type: ignore
 
-from ..errors import NeedsPermission
+from ..errors import NeedsPermission, SourceWiped
 from ..scrub import RawItem, scrub_item
 from ..scrub.models import KINDS
 from ..store import READ_STATE_SOURCES, Store
-from ..sync import BaseSyncer, ProgressFn, SyncResult, read_heartbeat
+from ..sync import BaseSyncer, ProgressFn, SyncResult, read_heartbeat, sync_fence
 
 log = logging.getLogger("safecontext.sources")
 
@@ -293,10 +293,22 @@ class BaseSource:
 
     # --- sync --------------------------------------------------------------
     def sync(self, progress: Optional[ProgressFn] = None) -> SyncResult:
-        if not self.connected:
-            return SyncResult(status="not_connected", message=f"{self.name} isn't connected.")
+        # The fence first, then the connected check: a "disconnect and delete" at any point after
+        # this line makes every write of this sync fail (SourceWiped), so nothing can come back.
+        with sync_fence(self.store, self.id):
+            if not self.connected:
+                return SyncResult(status="not_connected", message=f"{self.name} isn't connected.")
+            try:
+                return self._sync_fenced(progress)
+            except SourceWiped:
+                return SyncResult(status="cancelled",
+                                  message="Sync stopped: the source was disconnected and its data deleted.")
+
+    def _sync_fenced(self, progress: Optional[ProgressFn]) -> SyncResult:
         try:
             return self._syncer(progress).run()
+        except SourceWiped:
+            raise
         except Exception as e:  # building the client failed (auth, keychain...): record it, don't raise
             from .. import auth
             if isinstance(e, auth.NeedsReconnect):
@@ -342,6 +354,22 @@ class BaseSource:
 
 # --- wrapping a reader --------------------------------------------------------
 
+@dataclass
+class ReaderChanges:
+    """What happened at the source to records an earlier sync already stored, found by `read`.
+
+    changed      records to scrub and store again (an edited message), in the same form `read`
+                 yields. The cursor doesn't move for them.
+    current_ids  every stored id the source still has. Anything stored for this source that
+                 isn't in it (a message deleted or unsent at the source) is removed. None: the
+                 source can't tell, nothing is removed.
+    state        source_state keys to save once the above is applied (e.g. what was compared).
+    """
+    changed: List[Any] = field(default_factory=list)
+    current_ids: Optional[List[str]] = None
+    state: Dict[str, Optional[str]] = field(default_factory=dict)
+
+
 class ReaderSource(BaseSource):
     """A source built on a local reader: a function that yields plain
     dataclass records (readers/imessage.py, readers/whatsapp.py, ...).
@@ -373,6 +401,12 @@ class ReaderSource(BaseSource):
             unread right now (set RawItem.unread in to_item too). Read state can
             change without new records, so it's re-read after every sync and
             copied onto the stored items. Default None: no read state.
+        def changes(self) -> Optional[ReaderChanges]
+            For a source whose records can change or go away after they were
+            read (edited, unsent or deleted messages): what changed, found
+            during the last `read`. Applied after the new records are stored,
+            so the store keeps matching the source. Default None: records
+            never change once read.
 
     That's all: batching, scrubbing, storing, the per-source cursor, lock,
     heartbeat, progress and error handling come from here. Records are read,
@@ -395,6 +429,9 @@ class ReaderSource(BaseSource):
         return None
 
     def unread_ids(self) -> Optional[Iterable[str]]:
+        return None
+
+    def changes(self) -> Optional[ReaderChanges]:
         return None
 
     def connect(self, **options: Any) -> str:
@@ -431,11 +468,33 @@ class ReaderSyncer(BaseSyncer):
                 batch = []
         if batch:
             self._store_batch(batch, cursor)
+        self._apply_changes(self.src.changes())
         unread = self.src.unread_ids()
         if unread is not None:  # mirror the source's read state, which changes without new records
             self.store.replace_unread(self.source, unread)
 
+    def _apply_changes(self, ch: Optional[ReaderChanges]) -> None:
+        """Make what's stored match the source again for records synced earlier: store edited
+        records again, then remove whatever the source no longer has."""
+        if ch is None:
+            return
+        for i in range(0, len(ch.changed), self.src.batch_size):
+            self._store_records(ch.changed[i:i + self.src.batch_size])
+        if ch.current_ids is not None:
+            gone = self.store.delete_except(self.source, ch.current_ids)
+            if gone:
+                self.result.deleted += gone
+                log.info("%s: removed %d items deleted or unsent at the source", self.source, gone)
+        for key, value in ch.state.items():  # only after the changes are stored
+            self.state.set(key, value)
+
     def _store_batch(self, records: List[Any], cursor: Optional[str]) -> Optional[str]:
+        self._store_records(records)
+        cursor = self.src.cursor_of(records[-1])
+        self.state.set("cursor", cursor)  # only after the batch is stored
+        return cursor
+
+    def _store_records(self, records: List[Any]) -> None:
         results = []
         for rec in records:
             try:
@@ -448,9 +507,6 @@ class ReaderSyncer(BaseSyncer):
                 rid = str(getattr(rec, "id", "") or getattr(rec, "rowid", "") or self.src.cursor_of(rec))
                 results.append(self._error(rid, e))
         self.store.put_many(results, self.source)
-        cursor = self.src.cursor_of(records[-1])
-        self.state.set("cursor", cursor)  # only after the batch is stored
         self._count(results)
         self._report()
-        return cursor
 

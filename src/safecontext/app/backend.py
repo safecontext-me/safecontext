@@ -251,10 +251,9 @@ class Backend:
     @_safe
     def disconnect_source(self, source_id: str, wipe: bool = True) -> Dict[str, Any]:
         self._sources.get(source_id)
-        if wipe:
-            t = self._threads.get(source_id)
-            if t:
-                t.join(timeout=30)
+        # No need to wait for a running sync: the wipe bumps the source's epoch, and from then on
+        # every write that sync tries is refused (Store.sync_fence), so it stops at its next write
+        # and nothing it fetched can come back.
         self._sources.disconnect(source_id, wipe=bool(wipe))
         self._skipped.forget(source_id)
         self._last_result.pop(source_id, None)
@@ -333,7 +332,7 @@ class Backend:
         except Exception as e:  # Source.sync shouldn't raise; if it does, it stays this source's problem
             log.exception("%s sync crashed", source_id)
             result = SyncResult(status="retry_later", message=f"Sync stopped unexpectedly ({type(e).__name__}).")
-        if result.status != "busy":
+        if result.status not in ("busy", "cancelled"):  # cancelled: disconnected and deleted mid-sync
             self._last_result[source_id] = result
         self._progress[source_id] = result
         self._last_run[source_id] = time.time()  # a long first sync that stops waits a full gap, not none
