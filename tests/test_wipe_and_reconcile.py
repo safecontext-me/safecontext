@@ -223,3 +223,42 @@ def test_a_store_synced_before_the_edit_check_picks_up_old_edits(tmp_path):
     store.set_state("imessage", EDITS_KEY, None)
     assert src.sync().status == "ok"
     assert "edited before the upgrade" in store.read_item(guid).body
+
+
+def test_a_message_recovered_from_recently_deleted_comes_back(tmp_path):
+    """Recover in Messages puts the conversation link back with nothing new to read (QA, SPIC-7)."""
+    store, db, src = _imessage(tmp_path)
+    guid = _texts(db)[2]
+    con = sqlite3.connect(db)
+    rowid, = con.execute("SELECT ROWID FROM message WHERE guid = ?", (guid,)).fetchone()
+    chat, = con.execute("SELECT chat_id FROM chat_message_join WHERE message_id = ?", (rowid,)).fetchone()
+    con.execute("DELETE FROM chat_message_join WHERE message_id = ?", (rowid,))
+    con.commit()
+    assert src.sync().status == "ok"
+    assert store.read_item(guid) is None
+    con.execute("INSERT INTO chat_message_join VALUES (?, ?)", (chat, rowid))
+    con.commit()
+    con.close()
+    assert src.sync().status == "ok"
+    assert store.read_item(guid) is not None
+    # Back to normal: the next sync reads nothing again.
+    r = src.sync()
+    assert r.status == "ok" and r.fetched == 0 and r.deleted == 0
+
+
+def test_a_message_linked_to_a_conversation_late_is_stored(tmp_path):
+    """A row with no conversation link isn't shown; once Messages links it, it's read like any other."""
+    store, db, src = _imessage(tmp_path)
+    con = sqlite3.connect(db)
+    rowid, guid = con.execute("SELECT ROWID, guid FROM message WHERE text IS NOT NULL AND text != '' "
+                              "ORDER BY ROWID DESC").fetchone()
+    chat, = con.execute("SELECT chat_id FROM chat_message_join WHERE message_id = ?", (rowid,)).fetchone()
+    con.execute("DELETE FROM chat_message_join WHERE message_id = ?", (rowid,))
+    con.commit()
+    store.delete([guid], "imessage")  # as if it had no link when it was first read
+    assert src.sync().status == "ok" and store.read_item(guid) is None
+    con.execute("INSERT INTO chat_message_join VALUES (?, ?)", (chat, rowid))
+    con.commit()
+    con.close()
+    assert src.sync().status == "ok"
+    assert store.read_item(guid) is not None

@@ -110,7 +110,7 @@ class IMessageSource(ReaderSource):
             yield from r.messages(since_rowid=int(cursor or 0), until_rowid=end)
             # Messages already stored can be edited, unsent or deleted later without a new row, so
             # compare them each sync from the same open database; ReaderSyncer applies the result.
-            self._changes = self._find_changes(r, first=cursor is None, end=end)
+            self._changes = self._find_changes(r, cursor=cursor, end=end)
             # Read state changes without new rows (a chat read on the iPhone), so take the whole
             # unread set each sync from the same open database; ReaderSyncer copies it onto the store.
             self._unread = r.unread_guids()
@@ -137,18 +137,26 @@ class IMessageSource(ReaderSource):
         finally:
             self._convs, self._name = {}, (lambda h: None)
 
-    def _find_changes(self, r: reader.MessagesReader, *, first: bool, end: int) -> ReaderChanges:
+    def _find_changes(self, r: reader.MessagesReader, *, cursor: Optional[str], end: int) -> ReaderChanges:
+        first = cursor is None
+        synced = int(cursor or 0)  # rows above this are new this sync (the last batch isn't stored yet)
         before = json.loads(self.state.get(EDITS_KEY) or "{}")
         now = r.edit_versions(end)
         # The first sync reads every message as it is now; after that, a message whose edit time
         # moved (or that's edited for the first time) is read again. A store synced before this
         # check existed has no EDITS_KEY yet, so its edited messages are all read again once.
-        edited = [] if first else [g for g, v in now.items() if before.get(g) != v]
-        changed = list(r.messages_by_guid(edited).values()) if edited else []
+        reread = set() if first else {g for g, v in now.items() if before.get(g) != v}
         live: List[str] = []
-        for rowid, guid in r.live_rows(end):
+        stored = None if first else self.store.ids(self.id)
+        for rowid, guid, readable in r.live_rows(end):
             live.append(guid)
             live.append(str(rowid))  # ReaderSyncer stores a record that failed to scrub under its rowid
+            # Shown in Messages but not stored: recovered from Recently Deleted (its conversation
+            # link is back, with nothing new to read), or linked to a conversation only now.
+            if (stored is not None and readable and rowid <= synced
+                    and guid not in stored and str(rowid) not in stored):
+                reread.add(guid)
+        changed = list(r.messages_by_guid(sorted(reread)).values()) if reread else []
         return ReaderChanges(changed=changed, current_ids=live,
                              state={EDITS_KEY: json.dumps(now, sort_keys=True) if now else None})
 

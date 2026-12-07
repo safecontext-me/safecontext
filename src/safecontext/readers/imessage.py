@@ -442,12 +442,14 @@ class MessagesReader:
         return [r[0] for r in self.conn.execute(
             "SELECT guid FROM message WHERE is_read = 0 AND is_from_me = 0")]
 
-    def live_rows(self, until_rowid: int) -> List[Tuple[int, str]]:
-        """(ROWID, guid) of every message up to ``until_rowid`` that Messages still shows: still in a
+    def live_rows(self, until_rowid: int) -> List[Tuple[int, str, bool]]:
+        """(ROWID, guid, readable) of every message up to ``until_rowid`` that Messages still shows: still in a
         conversation (deleting a message or a whole conversation removes its chat_message_join row,
         and "Recently Deleted" keeps the row without one), not unsent, and with some text or an
         attachment left. A superset of what :meth:`messages` yields, so anything stored that isn't
-        listed here was deleted, unsent or emptied in Messages after it was read."""
+        listed here was deleted, unsent or emptied in Messages after it was read. ``readable`` is
+        False for rows :meth:`messages` never yields (group events, tapbacks and other associated
+        items), so a caller looking for messages to read again can skip them cheaply."""
         cols = self._cols["message"]
         where = ["m.ROWID <= ?",
                  "EXISTS (SELECT 1 FROM chat_message_join cmj WHERE cmj.message_id = m.ROWID)"]
@@ -462,8 +464,13 @@ class MessagesReader:
             content.append("COALESCE(m.cache_has_attachments, 0) != 0")
         if content:
             where.append("(" + " OR ".join(content) + ")")
-        sql = f"SELECT m.ROWID, m.guid FROM message m WHERE {' AND '.join(where)}"
-        return [(r[0], r[1]) for r in self.conn.execute(sql, (until_rowid,))]
+        readable = ["1"]
+        if "item_type" in cols:
+            readable.append("COALESCE(m.item_type, 0) = 0")
+        if "associated_message_type" in cols:
+            readable.append("COALESCE(m.associated_message_type, 0) < 1000")
+        sql = f"SELECT m.ROWID, m.guid, {' AND '.join(readable)} FROM message m WHERE {' AND '.join(where)}"
+        return [(r[0], r[1], bool(r[2])) for r in self.conn.execute(sql, (until_rowid,))]
 
     def edit_versions(self, until_rowid: int) -> Dict[str, int]:
         """guid -> date_edited for every edited message up to ``until_rowid`` (macOS 13+). A message
